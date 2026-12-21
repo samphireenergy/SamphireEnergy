@@ -1,0 +1,76 @@
+name: Gemini PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate and post Gemini review
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # Fetch the PR diff (capped to avoid oversized payloads)
+          gh pr diff "$PR_NUMBER" | head -c 45000 > pr_diff.txt
+
+          if [ ! -s pr_diff.txt ]; then
+            echo "No diff found, skipping review."
+            exit 0
+          fi
+
+          # Load GEMINI.md if present
+          RULES=""
+          if [ -f "GEMINI.md" ]; then
+            RULES=$(cat GEMINI.md)
+          fi
+
+          # Build JSON payload safely with jq
+          jq -n \
+            --arg rules "$RULES" \
+            --arg diff "$(cat pr_diff.txt)" \
+            '{
+              system_instruction: {
+                parts: [{ text: ("You are a senior full-stack code reviewer. Review this pull request strictly against these project rules:\n\n" + $rules + "\n\nKeep feedback concise, actionable, and grouped by: Bugs/Security, Database/API, and Quick Wins. If everything looks clean, say so briefly.") }]
+              },
+              contents: [{
+                parts: [{ text: ("Here is the PR diff:\n\n```diff\n" + $diff + "\n```") }]
+              }]
+            }' > payload.json
+
+          # Call Gemini API
+          curl -sS -X POST \
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -d @payload.json \
+            > response.json
+
+          # Extract the review text
+          REVIEW=$(jq -r '.candidates[0].content.parts[0].text // empty' response.json)
+
+          if [ -z "$REVIEW" ]; then
+            echo "Gemini API did not return a review. Response:"
+            cat response.json
+            exit 1
+          fi
+
+          # Post review as a PR comment
+          {
+            echo "## 🤖 Gemini Code Review"
+            echo ""
+            echo "$REVIEW"
+          } > comment.md
+
+          gh pr comment "$PR_NUMBER" --body-file comment.md
